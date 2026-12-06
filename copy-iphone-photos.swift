@@ -1167,6 +1167,20 @@ final class CompanionImporter {
             guard let status = try JSONSerialization.jsonObject(with: frame.payload) as? [String: Any] else {
                 throw ImportError(message: "Unexpected response from the iPhone")
             }
+            if status["op"] as? String == "progress" {
+                if let pct = status["progress"] as? Double {
+                    let percent = Int(pct * 100)
+                    print("Downloading \(item.name) from iCloud (\(percent)%)…")
+                }
+                continue
+            }
+            if status["op"] as? String == "reset" {
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                received = 0
+                print("iCloud download reset for \(item.name), retrying transfer…")
+                continue
+            }
             guard status["ok"] as? Bool == true else {
                 throw ImportError(message: "Fetch failed for \(item.name): \(status["error"] as? String ?? "unknown error")")
             }
