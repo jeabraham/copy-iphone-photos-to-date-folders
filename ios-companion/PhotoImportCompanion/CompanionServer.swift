@@ -71,7 +71,9 @@ final class CompanionServer: @unchecked Sendable {
         }
         let from = (request["from"] as? Double).map { Date(timeIntervalSince1970: $0) }
         let to = (request["to"] as? Double).map { Date(timeIntervalSince1970: $0) }
-        let assets = PhotoLibrary.list(from: from, to: to, excludeMovies: request["excludeMovies"] as? Bool ?? false)
+        let excludeMovies = request["excludeMovies"] as? Bool ?? false
+        let excludeLivePhotoVideos = request["excludeLivePhotoVideos"] as? Bool ?? true
+        let assets = PhotoLibrary.list(from: from, to: to, excludeMovies: excludeMovies, excludeLivePhotoVideos: excludeLivePhotoVideos)
         report("Listed \(assets.count) assets")
         try connection.sendJSON(["ok": true, "assets": assets])
     }

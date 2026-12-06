@@ -10,6 +10,10 @@ struct DestinationSettingsSheet: View {
             Text("Defaults for every source. Each memory card or iPhone can override them.")
                 .foregroundStyle(.secondary)
             Toggle("Include videos", isOn: $model.settings.includeVideos)
+            if model.settings.includeVideos {
+                Toggle("Exclude Live Photo 3s videos", isOn: $model.settings.excludeLivePhotoVideos)
+                    .padding(.leading, 16)
+            }
             Toggle("Overwrite existing files", isOn: $model.settings.overwrite)
             Toggle("Redownload deleted photos", isOn: $model.settings.redownloadDeletedFiles)
             Text("When off, previously imported card and iPhone files stay deleted, even when overwrite is on.")
@@ -55,6 +59,10 @@ struct SourceSettingsSheet: View {
                 TextField("Name", text: Binding(get: { source!.label }, set: { source!.label = $0 }))
                 TriStatePicker(title: "Include videos", value: Binding(
                     get: { source!.overrides.includeVideos }, set: { source!.overrides.includeVideos = $0 }))
+                if source!.overrides.includeVideos ?? model.settings.includeVideos {
+                    TriStatePicker(title: "Exclude Live Photo videos", value: Binding(
+                        get: { source!.overrides.excludeLivePhotoVideos }, set: { source!.overrides.excludeLivePhotoVideos = $0 }))
+                }
                 TriStatePicker(title: "Overwrite", value: Binding(
                     get: { source!.overrides.overwrite }, set: { source!.overrides.overwrite = $0 }))
                 TriStatePicker(title: "Dry run", value: Binding(

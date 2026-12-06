@@ -2,8 +2,8 @@ import Foundation
 
 // The app uses the shared inventory; copy-sd-photos.sh remains a simple standalone copier.
 enum CardImporter {
-    static let photoExtensions: Set<String> = ["jpg", "jpeg", "nef", "cr2", "dng", "arw", "heic", "tif", "tiff"]
-    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+    static let photoExtensions = Options.photoExtensions
+    static let videoExtensions = Options.videoExtensions
 
     static func run(job: ImportJob, isCancelled: () -> Bool, log: @escaping (String) -> Void) -> Int32 {
         let options: Options
@@ -79,7 +79,17 @@ enum CardImporter {
             }
             let name = file.lastPathComponent
             // Cards from some cameras carry AppleDouble companions that are not photos.
-            guard !name.hasPrefix("._"), extensions.contains(file.pathExtension.lowercased()) else { continue }
+            let ext = file.pathExtension.lowercased()
+            guard !name.hasPrefix("._"), extensions.contains(ext) else { continue }
+            if Self.videoExtensions.contains(ext) && options.excludeLivePhotoVideos {
+                let parent = file.deletingLastPathComponent()
+                let stem = file.deletingPathExtension().lastPathComponent
+                let hasPairedPhoto = Self.photoExtensions.contains { photoExt in
+                    manager.fileExists(atPath: parent.appendingPathComponent("\(stem).\(photoExt)").path)
+                        || manager.fileExists(atPath: parent.appendingPathComponent("\(stem).\(photoExt.uppercased())").path)
+                }
+                if hasPairedPhoto { continue }
+            }
             do {
                 let values = try file.resourceValues(forKeys: keys)
                 guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }

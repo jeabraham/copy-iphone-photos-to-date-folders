@@ -39,10 +39,14 @@ struct HistoricalImportConflict: LocalizedError {
 }
 
 struct Options {
+    static let photoExtensions: Set<String> = ["jpg", "jpeg", "nef", "cr2", "dng", "arw", "heic", "tif", "tiff"]
+    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+
     var destination = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     var start: Date?
     var end: Date?
     var excludeMovies = false
+    var excludeLivePhotoVideos = true
     var overwrite = false
     var adoptExisting = false
     var redownloadDeletedFiles = false
@@ -80,6 +84,8 @@ struct Options {
             let argument = arguments[index]
             switch argument {
             case "--exclude-movies": options.excludeMovies = true
+            case "--exclude-live-photo-videos": options.excludeLivePhotoVideos = true
+            case "--include-live-photo-videos": options.excludeLivePhotoVideos = false
             case "--overwrite": options.overwrite = true
             case "--adopt-existing": options.adoptExisting = true
             case "--redownload-deleted-files": options.redownloadDeletedFiles = true
@@ -698,7 +704,16 @@ final class Importer: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate 
             let inventory = try PhotoInventory(destination: options.destination, readOnly: options.dryRun)
             self.inventory = inventory
             let planner = try PhotoPlanner(options: options, records: inventory.records())
-            for file in (device.mediaFiles ?? []).compactMap({ $0 as? ICCameraFile }) {
+            let mediaFiles = (device.mediaFiles ?? []).compactMap({ $0 as? ICCameraFile })
+            let imageStems = Set(mediaFiles.compactMap { file -> String? in
+                guard let name = file.name else { return nil }
+                let ext = (name as NSString).pathExtension.lowercased()
+                if Options.photoExtensions.contains(ext) {
+                    return (name as NSString).deletingPathExtension.lowercased()
+                }
+                return nil
+            })
+            for file in mediaFiles {
                 guard let name = file.name,
                       let date = file.exifCreationDate ?? file.creationDate ?? file.fileCreationDate else {
                     print("Skipping (missing filename or date): \(file.name ?? "unnamed file")")
@@ -713,6 +728,10 @@ final class Importer: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate 
                 let movie = type?.conforms(to: .movie) == true
                 guard type?.conforms(to: .image) == true || movie else { continue }
                 if options.excludeMovies && movie { continue }
+                if options.excludeLivePhotoVideos && movie {
+                    let stem = (name as NSString).deletingPathExtension.lowercased()
+                    if imageStems.contains(stem) { continue }
+                }
                 let plan: PhotoPlan
                 do {
                     plan = try planner.plan(deviceID: identity, name: name,
@@ -1043,7 +1062,11 @@ final class CompanionImporter {
             let name = hello["name"] as? String ?? "iPhone"
             print("Connected to \(name) over USB.")
             let identity = options.deviceID.map { "manual:\($0)" } ?? "serial:\(Self.imageCaptureSerial(device.serial))"
-            var request: [String: Any] = ["op": "list", "excludeMovies": options.excludeMovies]
+            var request: [String: Any] = [
+                "op": "list",
+                "excludeMovies": options.excludeMovies,
+                "excludeLivePhotoVideos": options.excludeLivePhotoVideos
+            ]
             if let start = options.start { request["from"] = start.timeIntervalSince1970 }
             if let end = options.end { request["to"] = end.timeIntervalSince1970 }
             try channel.sendJSON(request)

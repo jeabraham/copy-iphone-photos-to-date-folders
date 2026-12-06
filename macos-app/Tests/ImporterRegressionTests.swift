@@ -220,6 +220,26 @@ func metadataIdentityUsesSourceFilenameAndWholeTimestamp() throws {
 }
 
 @Test
+func livePhotoVideoExclusionSettingIsRespected() throws {
+    var settings = ImportSettings()
+    settings.includeVideos = true
+    #expect(settings.excludeLivePhotoVideos == true)
+    let job = ImportJob(source: ImportSource(kind: .card, label: "Card", location: "/tmp"),
+                        mode: .card, destination: URL(fileURLWithPath: "/tmp"), settings: settings)
+    let options = try job.importerOptions()
+    #expect(options.excludeMovies == false)
+    #expect(options.excludeLivePhotoVideos == true)
+
+    var custom = settings
+    custom.excludeLivePhotoVideos = false
+    let customJob = ImportJob(source: ImportSource(kind: .card, label: "Card", location: "/tmp"),
+                              mode: .card, destination: URL(fileURLWithPath: "/tmp"), settings: custom)
+    let customOptions = try customJob.importerOptions()
+    #expect(customOptions.excludeMovies == false)
+    #expect(customOptions.excludeLivePhotoVideos == false)
+}
+
+@Test
 func historicalConflictsPreserveBothCopiesAndReportAmbiguity() throws {
     let f = try Fixture()
     let inventory = try PhotoInventory(destination: f.root, readOnly: false)
