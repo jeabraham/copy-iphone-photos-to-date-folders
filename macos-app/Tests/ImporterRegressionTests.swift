@@ -114,6 +114,24 @@ func onlyIdenticalBytesOnSamePhoneAreMerged(samePhone: Bool, sameBytes: Bool) th
     #expect((existing != nil) == (samePhone && sameBytes))
 }
 
+@Test(arguments: [3600.0, 7200.0, 1800.0])
+func timezoneIntegerHourOffsetIsRecognized(offset: Double) throws {
+    let f = try Fixture()
+    let inventory = try PhotoInventory(destination: f.root, readOnly: false)
+    let planner = try PhotoPlanner(options: f.options, records: [])
+    let first = try f.plan(planner)
+    try f.reserve(first, in: inventory)
+    try f.write(Data([10, 20, 30, 40]), to: first.target)
+    try inventory.complete(first.record, size: 4)
+    let next = try f.plan(planner, date: f.date.addingTimeInterval(offset))
+    try f.reserve(next, in: inventory)
+    let download = f.root.appendingPathComponent("download")
+    try f.write(Data([99, 99, 99, 99]), to: download)
+    let existing = try inventory.reuseIdenticalDownload(next.record, downloaded: download, size: 4, options: f.options)
+    let isIntegerHour = (offset == 3600.0 || offset == 7200.0)
+    #expect((existing != nil) == isIntegerHour)
+}
+
 @Test
 func oldSettingsAndCommandLine() throws {
     let old = Data(#"{"includeVideos":true,"overwrite":true,"dryRun":false,"adoptExisting":true,"fromDate":"2026-11-06"}"#.utf8)

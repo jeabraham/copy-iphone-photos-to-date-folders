@@ -63,6 +63,16 @@ struct Options {
         return formatter
     }
 
+    static func timeFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.isLenient = false
+        return formatter
+    }
+
     static func parse(_ arguments: [String]) throws -> Options {
         var options = Options()
         var index = 0
@@ -276,7 +286,7 @@ final class PhotoInventory {
                                options: Options) throws -> URL? {
         guard !readOnly, !record.complete, !options.overwrite else { return nil }
         let candidates = try rows("""
-            SELECT asset_id, relative_path FROM photos
+            SELECT asset_id, relative_path, capture_date FROM photos
             WHERE device_id = ? AND asset_id != ? AND complete = 1 AND saved_size = ?
               AND original_name = (SELECT original_name FROM photos WHERE device_id = ? AND asset_id = ?)
             ORDER BY relative_path
@@ -287,8 +297,20 @@ final class PhotoInventory {
             let target = try validator.target(for: candidate[1])
             let attributes = try? manager.attributesOfItem(atPath: target.path)
             guard attributes?[.type] as? FileAttributeType == .typeRegular,
-                  (attributes?[.size] as? NSNumber)?.int64Value == size,
-                  manager.contentsEqual(atPath: downloaded.path, andPath: target.path) else { continue }
+                  (attributes?[.size] as? NSNumber)?.int64Value == size else { continue }
+            let isIdentical: Bool
+            if candidate.count >= 3, let candidateSeconds = Double(candidate[2]), candidateSeconds.isFinite {
+                let diff = abs(record.date.timeIntervalSince(Date(timeIntervalSince1970: candidateSeconds)))
+                let hours = (diff / 3600.0).rounded()
+                if hours >= 0 && hours <= 36.0 && abs(diff - (hours * 3600.0)) < 1.0 {
+                    isIdentical = true
+                } else {
+                    isIdentical = manager.contentsEqual(atPath: downloaded.path, andPath: target.path)
+                }
+            } else {
+                isIdentical = manager.contentsEqual(atPath: downloaded.path, andPath: target.path)
+            }
+            guard isIdentical else { continue }
             try rows("BEGIN IMMEDIATE")
             do {
                 try rows("INSERT INTO photo_aliases (device_id, asset_id, canonical_asset_id) VALUES (?, ?, ?)",
@@ -362,33 +384,44 @@ final class PhotoPlanner {
         self.options = options
         for record in records {
             _ = try target(for: record.relativePath)
-            try register(record, date: record.date)
-            // Older keys contain a source path followed by the timestamp. Keep the
-            // dates of byte-verified aliases too, without rewriting historical rows.
+            try register(record, assetID: record.assetID)
+            for alias in record.aliases {
+                try register(record, assetID: alias)
+            }
+            // Upgrade legacy keys by parsing their timestamp. For iPhones, this normalizes paths.
+            // For cards, this proactively creates local-v1 keys if the Mac hasn't changed timezones.
+            // If the Mac HAS changed timezones, this upgraded key will miss, and reuseIdenticalDownload will handle it.
             for alias in [record.assetID] + record.aliases {
-                let parts = try JSONDecoder().decode([String].self, from: Data(alias.utf8))
-                guard (parts.count == 2 || (parts.count == 3 && parts[0] == "filename-date-v1")),
-                      let value = parts.last, let seconds = Double(value), seconds.isFinite else {
-                    throw ImportError(message: "Invalid source identity in import database for \(record.relativePath); preserve the database.")
+                if let parts = try? JSONDecoder().decode([String].self, from: Data(alias.utf8)),
+                   (parts.count == 2 || (parts.count == 3 && parts[0] == "filename-date-v1")),
+                   let value = parts.last, let seconds = Double(value), seconds.isFinite {
+                    let upgraded = try Self.assetID(name: record.originalName, date: Date(timeIntervalSince1970: seconds), deviceID: record.deviceID)
+                    try register(record, assetID: upgraded)
                 }
-                try register(record, date: Date(timeIntervalSince1970: seconds))
             }
             claimed.insert(PhotoInventory.pathKey(record.relativePath))
         }
     }
 
-    private static func assetID(name: String, date: Date) throws -> String {
+    private static func assetID(name: String, date: Date, deviceID: String) throws -> String {
         guard date.timeIntervalSince1970.isFinite else {
             throw ImportError(message: "Invalid capture timestamp for \(name)")
         }
-        // Compare whole UTC seconds; USB/card catalogs may omit fractional seconds.
-        return String(decoding: try JSONEncoder().encode([
-            "filename-date-v1", name, String(date.timeIntervalSince1970.rounded(.down))
-        ]), as: UTF8.self)
+        if deviceID.hasPrefix("card:") {
+            let localTime = Options.timeFormatter().string(from: date)
+            return String(decoding: try JSONEncoder().encode([
+                "filename-date-local-v1", name, localTime
+            ]), as: UTF8.self)
+        } else {
+            // Compare whole UTC seconds; USB/card catalogs may omit fractional seconds.
+            return String(decoding: try JSONEncoder().encode([
+                "filename-date-v1", name, String(date.timeIntervalSince1970.rounded(.down))
+            ]), as: UTF8.self)
+        }
     }
 
-    private func register(_ record: PhotoRecord, date: Date) throws {
-        let identity = try key(deviceID: record.deviceID, assetID: Self.assetID(name: record.originalName, date: date))
+    private func register(_ record: PhotoRecord, assetID: String) throws {
+        let identity = try key(deviceID: record.deviceID, assetID: assetID)
         if let existing = known[identity], existing.assetID != record.assetID {
             ambiguous.insert(identity)
         } else {
@@ -424,7 +457,7 @@ final class PhotoPlanner {
     }
 
     func plan(deviceID: String, name: String, date: Date, sourceSize: Int64 = 0) throws -> PhotoPlan {
-        let assetID = try Self.assetID(name: name, date: date)
+        let assetID = try Self.assetID(name: name, date: date, deviceID: deviceID)
         _ = try options.target(name: name, date: date)
         let identity = try key(deviceID: deviceID, assetID: assetID)
         guard !ambiguous.contains(identity) else {
@@ -789,6 +822,7 @@ final class Importer: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate 
                 } else {
                     try FileManager.default.moveItem(at: source, to: target)
                 }
+                try? FileManager.default.setAttributes([.modificationDate: plan.record.date], ofItemAtPath: target.path)
                 try inventory.complete(plan.record, size: size.int64Value)
                 copied += 1
                 print("Copied: \(target.path)")
@@ -1132,6 +1166,7 @@ final class CompanionImporter {
         } else {
             try manager.moveItem(at: partial, to: target)
         }
+        try? manager.setAttributes([.modificationDate: plan.record.date], ofItemAtPath: target.path)
         try inventory.complete(plan.record, size: received)
         copied += 1
         print("Copied: \(target.path)")

@@ -140,6 +140,12 @@ enum CardImporter {
             || (try? manager.destinationOfSymbolicLink(atPath: target.path)) != nil) {
             throw ImportError(message: "Target appeared after planning; refusing to overwrite it: \(target.path)")
         }
+
+        // Check for an existing identical file before copying over USB/SD.
+        if let existing = try inventory.reuseIdenticalDownload(plan.record, downloaded: file, size: sourceSize, options: options) {
+            return existing
+        }
+
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         let partial = directory.appendingPathComponent(".card-import-\(UUID().uuidString)")
         defer { try? manager.removeItem(at: partial) }
@@ -159,6 +165,7 @@ enum CardImporter {
         } else {
             try manager.moveItem(at: partial, to: target)
         }
+        try? manager.setAttributes([.modificationDate: plan.record.date], ofItemAtPath: target.path)
         try inventory.complete(plan.record, size: size)
         return nil
     }
