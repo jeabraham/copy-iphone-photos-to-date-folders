@@ -31,11 +31,22 @@ struct ImportError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct HistoricalImportConflict: LocalizedError {
+    let name: String
+    var errorDescription: String? {
+        "Multiple historical imports match the source, filename and timestamp for \(name). Skipping this photo; existing files and history have been preserved."
+    }
+}
+
 struct Options {
+    static let photoExtensions: Set<String> = ["jpg", "jpeg", "nef", "cr2", "dng", "arw", "heic", "tif", "tiff"]
+    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+
     var destination = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     var start: Date?
     var end: Date?
     var excludeMovies = false
+    var excludeLivePhotoVideos = true
     var overwrite = false
     var adoptExisting = false
     var redownloadDeletedFiles = false
@@ -56,6 +67,16 @@ struct Options {
         return formatter
     }
 
+    static func timeFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.isLenient = false
+        return formatter
+    }
+
     static func parse(_ arguments: [String]) throws -> Options {
         var options = Options()
         var index = 0
@@ -63,6 +84,8 @@ struct Options {
             let argument = arguments[index]
             switch argument {
             case "--exclude-movies": options.excludeMovies = true
+            case "--exclude-live-photo-videos": options.excludeLivePhotoVideos = true
+            case "--include-live-photo-videos": options.excludeLivePhotoVideos = false
             case "--overwrite": options.overwrite = true
             case "--adopt-existing": options.adoptExisting = true
             case "--redownload-deleted-files": options.redownloadDeletedFiles = true
@@ -138,6 +161,8 @@ struct PhotoRecord {
     let relativePath: String
     let complete: Bool
     let savedSize: Int64
+    let originalName: String
+    let date: Date
     var aliases: [String] = []
 }
 
@@ -250,10 +275,14 @@ final class PhotoInventory {
         let hasAliases = try rows("PRAGMA user_version").first?.first == "2"
         let aliases = hasAliases ? try rows("SELECT device_id, asset_id, canonical_asset_id FROM photo_aliases") : []
         let grouped = Dictionary(grouping: aliases, by: { [$0[0], $0[2]] })
-        return try rows("SELECT device_id, asset_id, relative_path, complete, saved_size FROM photos").map {
-            PhotoRecord(deviceID: $0[0], assetID: $0[1], relativePath: $0[2],
-                        complete: $0[3] == "1", savedSize: Int64($0[4]) ?? 0,
-                        aliases: (grouped[[$0[0], $0[1]]] ?? []).map { $0[1] })
+        return try rows("SELECT device_id, asset_id, relative_path, complete, saved_size, original_name, capture_date FROM photos").map {
+            guard let seconds = Double($0[6]), seconds.isFinite else {
+                throw ImportError(message: "Invalid capture timestamp in import database for \($0[2]); preserve the database.")
+            }
+            return PhotoRecord(deviceID: $0[0], assetID: $0[1], relativePath: $0[2],
+                               complete: $0[3] == "1", savedSize: Int64($0[4]) ?? 0,
+                               originalName: $0[5], date: Date(timeIntervalSince1970: seconds),
+                               aliases: (grouped[[$0[0], $0[1]]] ?? []).map { $0[1] })
         }
     }
 
@@ -263,7 +292,7 @@ final class PhotoInventory {
                                options: Options) throws -> URL? {
         guard !readOnly, !record.complete, !options.overwrite else { return nil }
         let candidates = try rows("""
-            SELECT asset_id, relative_path FROM photos
+            SELECT asset_id, relative_path, capture_date FROM photos
             WHERE device_id = ? AND asset_id != ? AND complete = 1 AND saved_size = ?
               AND original_name = (SELECT original_name FROM photos WHERE device_id = ? AND asset_id = ?)
             ORDER BY relative_path
@@ -274,8 +303,20 @@ final class PhotoInventory {
             let target = try validator.target(for: candidate[1])
             let attributes = try? manager.attributesOfItem(atPath: target.path)
             guard attributes?[.type] as? FileAttributeType == .typeRegular,
-                  (attributes?[.size] as? NSNumber)?.int64Value == size,
-                  manager.contentsEqual(atPath: downloaded.path, andPath: target.path) else { continue }
+                  (attributes?[.size] as? NSNumber)?.int64Value == size else { continue }
+            let isIdentical: Bool
+            if candidate.count >= 3, let candidateSeconds = Double(candidate[2]), candidateSeconds.isFinite {
+                let diff = abs(record.date.timeIntervalSince(Date(timeIntervalSince1970: candidateSeconds)))
+                let hours = (diff / 3600.0).rounded()
+                if hours >= 0 && hours <= 36.0 && abs(diff - (hours * 3600.0)) < 1.0 {
+                    isIdentical = true
+                } else {
+                    isIdentical = manager.contentsEqual(atPath: downloaded.path, andPath: target.path)
+                }
+            } else {
+                isIdentical = manager.contentsEqual(atPath: downloaded.path, andPath: target.path)
+            }
+            guard isIdentical else { continue }
             try rows("BEGIN IMMEDIATE")
             do {
                 try rows("INSERT INTO photo_aliases (device_id, asset_id, canonical_asset_id) VALUES (?, ?, ?)",
@@ -341,19 +382,56 @@ struct PhotoPlan {
 final class PhotoPlanner {
     let options: Options
     private var known: [String: PhotoRecord] = [:]
+    private var ambiguous: Set<String> = []
     private var claimed: Set<String> = []
-    private var planned: Set<String> = []
     private var scheduledPaths: Set<String> = []
 
     init(options: Options, records: [PhotoRecord]) throws {
         self.options = options
         for record in records {
             _ = try target(for: record.relativePath)
-            known[try key(deviceID: record.deviceID, assetID: record.assetID)] = record
+            try register(record, assetID: record.assetID)
             for alias in record.aliases {
-                known[try key(deviceID: record.deviceID, assetID: alias)] = record
+                try register(record, assetID: alias)
+            }
+            // Upgrade legacy keys by parsing their timestamp. For iPhones, this normalizes paths.
+            // For cards, this proactively creates local-v1 keys if the Mac hasn't changed timezones.
+            // If the Mac HAS changed timezones, this upgraded key will miss, and reuseIdenticalDownload will handle it.
+            for alias in [record.assetID] + record.aliases {
+                if let parts = try? JSONDecoder().decode([String].self, from: Data(alias.utf8)),
+                   (parts.count == 2 || (parts.count == 3 && parts[0] == "filename-date-v1")),
+                   let value = parts.last, let seconds = Double(value), seconds.isFinite {
+                    let upgraded = try Self.assetID(name: record.originalName, date: Date(timeIntervalSince1970: seconds), deviceID: record.deviceID)
+                    try register(record, assetID: upgraded)
+                }
             }
             claimed.insert(PhotoInventory.pathKey(record.relativePath))
+        }
+    }
+
+    private static func assetID(name: String, date: Date, deviceID: String) throws -> String {
+        guard date.timeIntervalSince1970.isFinite else {
+            throw ImportError(message: "Invalid capture timestamp for \(name)")
+        }
+        if deviceID.hasPrefix("card:") {
+            let localTime = Options.timeFormatter().string(from: date)
+            return String(decoding: try JSONEncoder().encode([
+                "filename-date-local-v1", name, localTime
+            ]), as: UTF8.self)
+        } else {
+            // Compare whole UTC seconds; USB/card catalogs may omit fractional seconds.
+            return String(decoding: try JSONEncoder().encode([
+                "filename-date-v1", name, String(date.timeIntervalSince1970.rounded(.down))
+            ]), as: UTF8.self)
+        }
+    }
+
+    private func register(_ record: PhotoRecord, assetID: String) throws {
+        let identity = try key(deviceID: record.deviceID, assetID: assetID)
+        if let existing = known[identity], existing.assetID != record.assetID {
+            ambiguous.insert(identity)
+        } else {
+            known[identity] = record
         }
     }
 
@@ -384,16 +462,21 @@ final class PhotoPlanner {
             || (try? FileManager.default.destinationOfSymbolicLink(atPath: target.path)) != nil
     }
 
-    func plan(deviceID: String, sourcePath: String, name: String, date: Date, sourceSize: Int64 = 0) throws -> PhotoPlan {
-        let assetID = String(decoding: try JSONEncoder().encode([sourcePath, String(date.timeIntervalSince1970)]), as: UTF8.self)
+    func plan(deviceID: String, name: String, date: Date, sourceSize: Int64 = 0) throws -> PhotoPlan {
+        let assetID = try Self.assetID(name: name, date: date, deviceID: deviceID)
+        _ = try options.target(name: name, date: date)
         let identity = try key(deviceID: deviceID, assetID: assetID)
-        guard planned.insert(identity).inserted else {
-            throw ImportError(message: "Ambiguous duplicate source identity for \(name); refusing to merge distinct catalog entries.")
+        guard !ambiguous.contains(identity) else {
+            throw HistoricalImportConflict(name: name)
         }
+        let storedAssetID = known[identity]?.assetID ?? assetID
         if let record = known[identity] {
             let saved = try target(for: record.relativePath)
             if record.complete && !exists(saved) && !options.redownloadDeletedFiles {
                 return PhotoPlan(record: record, target: saved, skip: true, replace: false, deleted: true)
+            }
+            if scheduledPaths.contains(PhotoInventory.pathKey(record.relativePath)) {
+                return PhotoPlan(record: record, target: saved, skip: true, replace: false)
             }
             if record.complete || !exists(saved) {
                 let attributes = try? FileManager.default.attributesOfItem(atPath: saved.path)
@@ -403,12 +486,11 @@ final class PhotoPlanner {
                 if exists(saved) && !intact && !options.overwrite {
                     throw ImportError(message: "Recorded photo has changed or is unreadable: \(saved.path). Use --overwrite to refresh it.")
                 }
-                let alreadyScheduled = !scheduledPaths.insert(PhotoInventory.pathKey(record.relativePath)).inserted
-                return PhotoPlan(record: record, target: saved, skip: alreadyScheduled || (intact && !options.overwrite),
+                scheduledPaths.insert(PhotoInventory.pathKey(record.relativePath))
+                return PhotoPlan(record: record, target: saved, skip: intact && !options.overwrite,
                                  replace: record.complete && options.overwrite)
             }
         }
-        _ = try options.target(name: name, date: date)
         let day = Options.dateFormatter().string(from: date)
         var relative = "\(day.prefix(4))/\(day)/\(name)"
         let base = try target(for: relative)
@@ -420,7 +502,8 @@ final class PhotoPlanner {
             guard attributes[.type] as? FileAttributeType == .typeRegular, size > 0, size == sourceSize else {
                 throw ImportError(message: "Cannot adopt \(base.path): not a regular file matching the device's size. Verify the file manually or import without --adopt-existing.")
             }
-            let record = PhotoRecord(deviceID: deviceID, assetID: assetID, relativePath: relative, complete: true, savedSize: size)
+            let record = PhotoRecord(deviceID: deviceID, assetID: storedAssetID, relativePath: relative,
+                                     complete: true, savedSize: size, originalName: name, date: date)
             known[identity] = record
             claimed.insert(PhotoInventory.pathKey(relative))
             return PhotoPlan(record: record, target: base, skip: true, replace: false, adopt: true)
@@ -437,9 +520,11 @@ final class PhotoPlanner {
             let ending = counter == 1 ? "" : "_\(counter)"
             relative = "\(day.prefix(4))/\(day)/\(stem)__\(suffix)\(ending)\(ext.isEmpty ? "" : "." + ext)"
         }
-        let record = PhotoRecord(deviceID: deviceID, assetID: assetID, relativePath: relative, complete: false, savedSize: 0)
+        let record = PhotoRecord(deviceID: deviceID, assetID: storedAssetID, relativePath: relative,
+                                 complete: false, savedSize: 0, originalName: name, date: date)
         known[identity] = record
         claimed.insert(PhotoInventory.pathKey(relative))
+        scheduledPaths.insert(PhotoInventory.pathKey(relative))
         return PhotoPlan(record: record, target: try target(for: relative), skip: false, replace: false)
     }
 }
@@ -619,7 +704,16 @@ final class Importer: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate 
             let inventory = try PhotoInventory(destination: options.destination, readOnly: options.dryRun)
             self.inventory = inventory
             let planner = try PhotoPlanner(options: options, records: inventory.records())
-            for file in (device.mediaFiles ?? []).compactMap({ $0 as? ICCameraFile }) {
+            let mediaFiles = (device.mediaFiles ?? []).compactMap({ $0 as? ICCameraFile })
+            let imageStems = Set(mediaFiles.compactMap { file -> String? in
+                guard let name = file.name else { return nil }
+                let ext = (name as NSString).pathExtension.lowercased()
+                if Options.photoExtensions.contains(ext) {
+                    return (name as NSString).deletingPathExtension.lowercased()
+                }
+                return nil
+            })
+            for file in mediaFiles {
                 guard let name = file.name,
                       let date = file.exifCreationDate ?? file.creationDate ?? file.fileCreationDate else {
                     print("Skipping (missing filename or date): \(file.name ?? "unnamed file")")
@@ -634,18 +728,19 @@ final class Importer: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate 
                 let movie = type?.conforms(to: .movie) == true
                 guard type?.conforms(to: .image) == true || movie else { continue }
                 if options.excludeMovies && movie { continue }
-                var components = [name]
-                var folder = file.parentFolder
-                while let parent = folder {
-                    guard let folderName = parent.name else {
-                        throw ImportError(message: "Missing source folder name for \(name); cannot build a reliable inventory key.")
-                    }
-                    components.insert(folderName, at: 0)
-                    folder = parent.parentFolder
+                if options.excludeLivePhotoVideos && movie {
+                    let stem = (name as NSString).deletingPathExtension.lowercased()
+                    if imageStems.contains(stem) { continue }
                 }
-                let sourcePath = String(decoding: try JSONEncoder().encode(components), as: UTF8.self)
-                let plan = try planner.plan(deviceID: identity, sourcePath: sourcePath, name: name,
+                let plan: PhotoPlan
+                do {
+                    plan = try planner.plan(deviceID: identity, name: name,
                                             date: date, sourceSize: Int64(file.fileSize))
+                } catch let conflict as HistoricalImportConflict {
+                    failures += 1
+                    importerErrorSink(conflict.localizedDescription)
+                    continue
+                }
                 if plan.skip {
                     if plan.adopt {
                         try inventory.reserve(plan.record, deviceName: device.name ?? "camera", originalName: name,
@@ -746,6 +841,7 @@ final class Importer: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate 
                 } else {
                     try FileManager.default.moveItem(at: source, to: target)
                 }
+                try? FileManager.default.setAttributes([.modificationDate: plan.record.date], ofItemAtPath: target.path)
                 try inventory.complete(plan.record, size: size.int64Value)
                 copied += 1
                 print("Copied: \(target.path)")
@@ -966,7 +1062,11 @@ final class CompanionImporter {
             let name = hello["name"] as? String ?? "iPhone"
             print("Connected to \(name) over USB.")
             let identity = options.deviceID.map { "manual:\($0)" } ?? "serial:\(Self.imageCaptureSerial(device.serial))"
-            var request: [String: Any] = ["op": "list", "excludeMovies": options.excludeMovies]
+            var request: [String: Any] = [
+                "op": "list",
+                "excludeMovies": options.excludeMovies,
+                "excludeLivePhotoVideos": options.excludeLivePhotoVideos
+            ]
             if let start = options.start { request["from"] = start.timeIntervalSince1970 }
             if let end = options.end { request["to"] = end.timeIntervalSince1970 }
             try channel.sendJSON(request)
@@ -983,10 +1083,16 @@ final class CompanionImporter {
                 let date = Date(timeIntervalSince1970: seconds)
                 for resource in resources {
                     guard let type = resource["type"] as? String, let file = resource["name"] as? String else { continue }
-                    let sourcePath = String(decoding: try JSONEncoder().encode(["companion", id, type, file]), as: UTF8.self)
                     let size = (resource["size"] as? NSNumber)?.int64Value ?? 0
-                    let plan = try planner.plan(deviceID: identity, sourcePath: sourcePath, name: file,
+                    let plan: PhotoPlan
+                    do {
+                        plan = try planner.plan(deviceID: identity, name: file,
                                                 date: date, sourceSize: size)
+                    } catch let conflict as HistoricalImportConflict {
+                        failures += 1
+                        importerErrorSink(conflict.localizedDescription)
+                        continue
+                    }
                     if plan.adopt {
                         try inventory.reserve(plan.record, deviceName: name, originalName: file,
                                               date: date, sourceSize: size, modified: nil)
@@ -1061,6 +1167,20 @@ final class CompanionImporter {
             guard let status = try JSONSerialization.jsonObject(with: frame.payload) as? [String: Any] else {
                 throw ImportError(message: "Unexpected response from the iPhone")
             }
+            if status["op"] as? String == "progress" {
+                if let pct = status["progress"] as? Double {
+                    let percent = Int(pct * 100)
+                    print("Downloading \(item.name) from iCloud (\(percent)%)…")
+                }
+                continue
+            }
+            if status["op"] as? String == "reset" {
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                received = 0
+                print("iCloud download reset for \(item.name), retrying transfer…")
+                continue
+            }
             guard status["ok"] as? Bool == true else {
                 throw ImportError(message: "Fetch failed for \(item.name): \(status["error"] as? String ?? "unknown error")")
             }
@@ -1083,6 +1203,7 @@ final class CompanionImporter {
         } else {
             try manager.moveItem(at: partial, to: target)
         }
+        try? manager.setAttributes([.modificationDate: plan.record.date], ofItemAtPath: target.path)
         try inventory.complete(plan.record, size: received)
         copied += 1
         print("Copied: \(target.path)")

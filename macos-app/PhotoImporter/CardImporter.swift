@@ -2,8 +2,8 @@ import Foundation
 
 // The app uses the shared inventory; copy-sd-photos.sh remains a simple standalone copier.
 enum CardImporter {
-    static let photoExtensions: Set<String> = ["jpg", "jpeg", "nef", "cr2", "dng", "arw", "heic", "tif", "tiff"]
-    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+    static let photoExtensions = Options.photoExtensions
+    static let videoExtensions = Options.videoExtensions
 
     static func run(job: ImportJob, isCancelled: () -> Bool, log: @escaping (String) -> Void) -> Int32 {
         let options: Options
@@ -79,7 +79,17 @@ enum CardImporter {
             }
             let name = file.lastPathComponent
             // Cards from some cameras carry AppleDouble companions that are not photos.
-            guard !name.hasPrefix("._"), extensions.contains(file.pathExtension.lowercased()) else { continue }
+            let ext = file.pathExtension.lowercased()
+            guard !name.hasPrefix("._"), extensions.contains(ext) else { continue }
+            if Self.videoExtensions.contains(ext) && options.excludeLivePhotoVideos {
+                let parent = file.deletingLastPathComponent()
+                let stem = file.deletingPathExtension().lastPathComponent
+                let hasPairedPhoto = Self.photoExtensions.contains { photoExt in
+                    manager.fileExists(atPath: parent.appendingPathComponent("\(stem).\(photoExt)").path)
+                        || manager.fileExists(atPath: parent.appendingPathComponent("\(stem).\(photoExt.uppercased())").path)
+                }
+                if hasPairedPhoto { continue }
+            }
             do {
                 let values = try file.resourceValues(forKeys: keys)
                 guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
@@ -89,11 +99,8 @@ enum CardImporter {
                     continue
                 }
                 guard options.includes(date) else { continue }
-                // Enumeration may expand /var to /private/var; use depth rather than
-                // subtracting an absolute path prefix to keep identity independent of mount location.
-                let relativePath = file.pathComponents.suffix(walker.level).joined(separator: "/")
                 let size = Int64(values.fileSize ?? 0)
-                let plan = try planner.plan(deviceID: identity, sourcePath: relativePath, name: name,
+                let plan = try planner.plan(deviceID: identity, name: name,
                                             date: date, sourceSize: size)
                 if plan.adopt {
                     try inventory.reserve(plan.record, deviceName: job.source.label, originalName: name,
@@ -143,6 +150,12 @@ enum CardImporter {
             || (try? manager.destinationOfSymbolicLink(atPath: target.path)) != nil) {
             throw ImportError(message: "Target appeared after planning; refusing to overwrite it: \(target.path)")
         }
+
+        // Check for an existing identical file before copying over USB/SD.
+        if let existing = try inventory.reuseIdenticalDownload(plan.record, downloaded: file, size: sourceSize, options: options) {
+            return existing
+        }
+
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         let partial = directory.appendingPathComponent(".card-import-\(UUID().uuidString)")
         defer { try? manager.removeItem(at: partial) }
@@ -162,6 +175,7 @@ enum CardImporter {
         } else {
             try manager.moveItem(at: partial, to: target)
         }
+        try? manager.setAttributes([.modificationDate: plan.record.date], ofItemAtPath: target.path)
         try inventory.complete(plan.record, size: size)
         return nil
     }

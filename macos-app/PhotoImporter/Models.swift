@@ -2,6 +2,7 @@ import Foundation
 
 struct ImportSettings: Codable, Equatable {
     var includeVideos = false
+    var excludeLivePhotoVideos = true
     var overwrite = false
     var dryRun = false
     var adoptExisting = true
@@ -13,12 +14,13 @@ struct ImportSettings: Codable, Equatable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case includeVideos, overwrite, dryRun, adoptExisting, redownloadDeletedFiles, fromDate, toDate
+        case includeVideos, excludeLivePhotoVideos, overwrite, dryRun, adoptExisting, redownloadDeletedFiles, fromDate, toDate
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         includeVideos = try values.decodeIfPresent(Bool.self, forKey: .includeVideos) ?? false
+        excludeLivePhotoVideos = try values.decodeIfPresent(Bool.self, forKey: .excludeLivePhotoVideos) ?? true
         overwrite = try values.decodeIfPresent(Bool.self, forKey: .overwrite) ?? false
         dryRun = try values.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
         adoptExisting = try values.decodeIfPresent(Bool.self, forKey: .adoptExisting) ?? true
@@ -30,6 +32,7 @@ struct ImportSettings: Codable, Equatable {
 
 struct SourceOverrides: Codable, Equatable {
     var includeVideos: Bool?
+    var excludeLivePhotoVideos: Bool?
     var overwrite: Bool?
     var dryRun: Bool?
 }
@@ -54,6 +57,7 @@ struct ImportSource: Codable, Identifiable, Equatable {
     func effectiveSettings(_ base: ImportSettings) -> ImportSettings {
         var settings = base
         if let value = overrides.includeVideos { settings.includeVideos = value }
+        if let value = overrides.excludeLivePhotoVideos { settings.excludeLivePhotoVideos = value }
         if let value = overrides.overwrite { settings.overwrite = value }
         if let value = overrides.dryRun { settings.dryRun = value }
         return settings
@@ -78,6 +82,7 @@ struct ImportJob {
         var options = Options()
         options.destination = destination.standardizedFileURL
         options.excludeMovies = !settings.includeVideos
+        options.excludeLivePhotoVideos = settings.includeVideos ? settings.excludeLivePhotoVideos : true
         options.overwrite = settings.overwrite
         options.adoptExisting = settings.adoptExisting && !settings.overwrite
         options.dryRun = settings.dryRun
