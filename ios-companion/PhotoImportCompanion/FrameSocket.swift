@@ -15,6 +15,7 @@ struct SocketError: LocalizedError {
 final class FrameSocket {
     static let maxFrame = 64 * 1024 * 1024
     let descriptor: Int32
+    private let writeLock = NSLock()
 
     init(descriptor: Int32) {
         self.descriptor = descriptor
@@ -49,6 +50,8 @@ final class FrameSocket {
     }
 
     func sendFrame(_ kind: FrameKind, _ payload: Data) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         var header = Data(count: 5)
         let length = UInt32(payload.count).bigEndian
         withUnsafeBytes(of: length) { header.replaceSubrange(0..<4, with: $0) }

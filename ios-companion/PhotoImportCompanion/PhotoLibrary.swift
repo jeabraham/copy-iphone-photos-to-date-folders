@@ -20,7 +20,7 @@ enum PhotoLibrary {
         await PHPhotoLibrary.requestAuthorization(for: .readWrite)
     }
 
-    static func list(from: Date?, to: Date?, excludeMovies: Bool) -> [[String: Any]] {
+    static func list(from: Date?, to: Date?, excludeMovies: Bool, excludeLivePhotoVideos: Bool = true) -> [[String: Any]] {
         let options = PHFetchOptions()
         var predicates: [NSPredicate] = []
         if let from = from { predicates.append(NSPredicate(format: "creationDate >= %@", from as NSDate)) }
@@ -30,8 +30,9 @@ enum PhotoLibrary {
         PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in
             guard let date = asset.creationDate else { return }
             let resources: [[String: Any]] = PHAssetResource.assetResources(for: asset).compactMap {
-                guard let type = OriginalResource.name(for: $0.type),
-                      !(excludeMovies && OriginalResource.isMovie(type)) else { return nil }
+                guard let type = OriginalResource.name(for: $0.type) else { return nil }
+                if excludeMovies && OriginalResource.isMovie(type) { return nil }
+                if excludeLivePhotoVideos && type == "pairedVideo" { return nil }
                 // "fileSize" is an unofficial but long-stable key; 0 means unknown.
                 let size = ($0.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
                 return ["type": type, "name": $0.originalFilename, "size": size]

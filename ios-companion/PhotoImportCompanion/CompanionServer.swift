@@ -71,7 +71,9 @@ final class CompanionServer: @unchecked Sendable {
         }
         let from = (request["from"] as? Double).map { Date(timeIntervalSince1970: $0) }
         let to = (request["to"] as? Double).map { Date(timeIntervalSince1970: $0) }
-        let assets = PhotoLibrary.list(from: from, to: to, excludeMovies: request["excludeMovies"] as? Bool ?? false)
+        let excludeMovies = request["excludeMovies"] as? Bool ?? false
+        let excludeLivePhotoVideos = request["excludeLivePhotoVideos"] as? Bool ?? true
+        let assets = PhotoLibrary.list(from: from, to: to, excludeMovies: excludeMovies, excludeLivePhotoVideos: excludeLivePhotoVideos)
         report("Listed \(assets.count) assets")
         try connection.sendJSON(["ok": true, "assets": assets])
     }
@@ -88,24 +90,51 @@ final class CompanionServer: @unchecked Sendable {
         options.isNetworkAccessAllowed = true
         options.progressHandler = { [report] progress in
             report("Downloading \(name) from iCloud: \(Int(progress * 100))%")
+            try? connection.sendJSON(["op": "progress", "progress": progress, "name": name])
         }
-        let done = DispatchSemaphore(value: 0)
-        var failure: Error?
+
+        let maxAttempts = 3
         var total = 0
-        // The data handler blocks on the socket, which gives the Mac backpressure over the phone.
-        PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { data in
-            guard failure == nil else { return }
-            do {
-                try connection.sendFrame(.data, data)
-                total += data.count
-            } catch { failure = error }
-        }, completionHandler: { error in
-            if failure == nil { failure = error }
-            done.signal()
-        })
-        done.wait()
-        if let failure = failure as? SocketError { throw failure }
-        if let failure = failure {
+        var lastFailure: Error?
+
+        for attempt in 1...maxAttempts {
+            if attempt > 1 {
+                if total > 0 {
+                    try? connection.sendJSON(["op": "reset", "name": name])
+                    total = 0
+                }
+                report("Retrying iCloud download for \(name) (attempt \(attempt) of \(maxAttempts))…")
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+
+            let done = DispatchSemaphore(value: 0)
+            var currentFailure: Error?
+            var currentTotal = 0
+
+            PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { data in
+                guard currentFailure == nil else { return }
+                do {
+                    try connection.sendFrame(.data, data)
+                    currentTotal += data.count
+                } catch { currentFailure = error }
+            }, completionHandler: { error in
+                if currentFailure == nil { currentFailure = error }
+                done.signal()
+            })
+            done.wait()
+
+            total += currentTotal
+            if let failure = currentFailure {
+                if failure is SocketError { throw failure }
+                lastFailure = failure
+                continue
+            } else {
+                lastFailure = nil
+                break
+            }
+        }
+
+        if let failure = lastFailure {
             try connection.sendJSON(["ok": false, "error": failure.localizedDescription])
         } else {
             try connection.sendJSON(["ok": true, "bytes": total])
