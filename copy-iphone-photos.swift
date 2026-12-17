@@ -181,7 +181,18 @@ final class PhotoInventory {
                 try manager.createDirectory(at: destination, withIntermediateDirectories: true)
                 let lock = destination.appendingPathComponent(".iphone-import.lock")
                 lockDescriptor = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-                guard lockDescriptor >= 0, lockf(lockDescriptor, F_TLOCK, 0) == 0 else {
+                guard lockDescriptor >= 0 else {
+                    throw ImportError(message: "Cannot open inventory lock at \(lock.path): \(String(cString: strerror(errno)))")
+                }
+                var locked = lockf(lockDescriptor, F_TLOCK, 0) == 0
+                #if os(macOS)
+                // Some SMB shares reject POSIX record locks but support whole-file locks.
+                // Never switch lock types when another importer holds the record lock.
+                if !locked && (errno == ENOTSUP || errno == EOPNOTSUPP) {
+                    locked = flock(lockDescriptor, LOCK_EX | LOCK_NB) == 0
+                }
+                #endif
+                guard locked else {
                     throw ImportError(message: "Cannot lock import inventory. Another importer may be using this destination.")
                 }
             }
